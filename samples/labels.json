@@ -1,0 +1,36 @@
+{
+  "_说明": "每列：left=牌左边缘x，bottom=最下面一张牌的上边缘y，cards=从上到下。点数 2-10 J Q K A，花色 s=黑桃 h=红桃 c=梅花 d=方块，★=红桃级牌，BJ=大王 SJ=小王",
+  "hand1.jpg": {
+    "level": null,
+    "step": 40,
+    "columns": [
+      {"left": 30, "bottom": 190, "cards": ["SJ"]},
+      {"left": 107, "bottom": 190, "cards": ["Kd", "Kc", "Kh"]},
+      {"left": 182, "bottom": 190, "cards": ["Qd", "Qc", "Qc", "Qh", "Qs"]},
+      {"left": 257, "bottom": 190, "cards": ["9d", "9c", "9c", "9h"]},
+      {"left": 332, "bottom": 190, "cards": ["8d", "8c", "8s", "8s"]},
+      {"left": 408, "bottom": 190, "cards": ["7d", "7c"]},
+      {"left": 483, "bottom": 190, "cards": ["6d"]},
+      {"left": 558, "bottom": 190, "cards": ["5d", "5s"]},
+      {"left": 634, "bottom": 190, "cards": ["2d", "2c", "2c", "2s", "2s"]}
+    ]
+  },
+  "hand2.jpg": {
+    "level": "10",
+    "step": 40,
+    "columns": [
+      {"left": 20, "bottom": 150, "cards": ["BJ"]},
+      {"left": 96, "bottom": 150, "cards": ["10c", "★", "10s", "10s"]},
+      {"left": 171, "bottom": 150, "cards": ["Ac", "As"]},
+      {"left": 247, "bottom": 150, "cards": ["Kh", "Kh", "Ks", "Ks"]},
+      {"left": 322, "bottom": 150, "cards": ["Qd", "Qs"]},
+      {"left": 397, "bottom": 150, "cards": ["Jc"]},
+      {"left": 473, "bottom": 150, "cards": ["9s"]},
+      {"left": 548, "bottom": 150, "cards": ["8d", "8c", "8c"]},
+      {"left": 624, "bottom": 150, "cards": ["7d", "7d", "7c"]},
+      {"left": 699, "bottom": 150, "cards": ["5c", "5s"]},
+      {"left": 774, "bottom": 150, "cards": ["4h", "4s"]},
+      {"left": 850, "bottom": 150, "cards": ["3c", "3c"]}
+    ]
+  }
+}

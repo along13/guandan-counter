@@ -1,0 +1,16 @@
+# 打包与构建产物（上传到 GitHub Releases，不进 git 源码库）
+dist/
+build/
+*.exe
+
+# Python 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# 运行时产生的临时/调试文件
+captures/
+selftest.txt
+samples/_det_*.png
+samples/_montage.png
