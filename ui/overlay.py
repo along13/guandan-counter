@@ -10,8 +10,10 @@ from PySide6.QtWidgets import (
 )
 
 from core.counter import (
-    BIG_JOKER, HAND_SIZE, LEVEL_RANKS, RANKS, SMALL_JOKER, STAR, Counter,
+    BIG_JOKER, HAND_SIZE, LEVEL_RANKS, PLAYERS, RANKS, SMALL_JOKER, STAR, Counter,
 )
+
+AUTO_INTERVAL_MS = 350   # 自动记牌的识别间隔
 
 # Windows 虚拟键码 -> 点数（用虚拟键码可以不受 Shift 影响）
 _VK_RANK: dict[int, str] = {}
@@ -43,6 +45,13 @@ HELP_TEXT = """操作方法
   Alt + 点数键：对应点数减 1（如 Alt+A、Alt+K、Alt+2）
   Alt + Shift + 点数键：加 1
   Alt + Z：撤销      Alt + C：收起/展开      Alt + R：识别手牌
+  Alt + W：开/关自动记牌
+
+自动记牌（F3 或「自动」按钮）：
+       第一次打开时依次框选「上家 / 对家 / 下家」的出牌区域（框住牌出现的地方，
+       别框进头像和剩余张数的数字），之后会记住。开启后每 0.35 秒看一次，
+       某家出了新牌就自动扣掉，并更新这家剩余手牌数。右键菜单可以重新框选。
+       下面三家的格子：左键剩余张数 -1，右键 +1（识别错了可以手动修正）。
 
 防误触：右键菜单可勾选「允许滚轮加减」。
 
@@ -84,6 +93,13 @@ QLabel#count { font-size: 18px; font-weight: bold; color: #ffffff; }
 QFrame#cell[high="true"][level="false"] QLabel#count { color: #f0b840; }
 QFrame#cell[zero="true"] QLabel#count { color: #555c6b; }
 QFrame#cell[zero="true"] QLabel#rank { color: #555c6b; }
+QFrame#player { background: #2a2f3c; border: 1px solid #3a4152; border-radius: 4px; }
+QFrame#player:hover { border-color: #7a869e; }
+QFrame#player[flash="true"] { border: 2px solid #f0c040; }
+QFrame#player[low="true"] QLabel#pcount { color: #ff7070; }
+QLabel#pname { font-size: 12px; color: #c0c8d8; font-weight: bold; }
+QLabel#pcount { font-size: 16px; font-weight: bold; color: #ffffff; }
+QLabel#plast { font-size: 12px; color: #b8c0d0; }
 """
 
 
@@ -185,6 +201,86 @@ class CardCell(QFrame):
         e.accept()
 
 
+class PlayerBox(QFrame):
+    """一家：名字、剩余手牌数、最近一手。左键 -1，右键 +1；按住拖动可以移动窗口。"""
+
+    clicked = Signal(str, int)
+
+    def __init__(self, player: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.player = player
+        self._press_pos: QPoint | None = None
+        self._dragging = False
+        self.setObjectName("player")
+        self.setFocusPolicy(Qt.NoFocus)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip(f"{player}：左键剩余 -1，右键 +1")
+        self.name = QLabel(player)
+        self.name.setObjectName("pname")
+        self.count = QLabel(str(HAND_SIZE))
+        self.count.setObjectName("pcount")
+        self.last = QLabel("—")
+        self.last.setObjectName("plast")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(6, 2, 6, 2)
+        lay.setSpacing(6)
+        lay.addWidget(self.name)
+        lay.addWidget(self.count)
+        lay.addWidget(self.last, 1)
+        self._flash_timer = QTimer(self)
+        self._flash_timer.setSingleShot(True)
+        self._flash_timer.timeout.connect(lambda: self._set_flash(False))
+
+    def update_view(self, left: int, last: dict[str, int]) -> None:
+        self.count.setText(f"{left}张")
+        self.setProperty("low", left <= 6)
+        if last:
+            parts = []
+            for r in RANKS:
+                parts += [r] * last.get(r, 0)
+            self.last.setText(" ".join(parts))
+        else:
+            self.last.setText("—")
+        _repolish(self)
+
+    def flash(self) -> None:
+        self._set_flash(True)
+        self._flash_timer.start(1200)
+
+    def _set_flash(self, on: bool) -> None:
+        self.setProperty("flash", on)
+        _repolish(self)
+
+    def mousePressEvent(self, e: QMouseEvent) -> None:
+        if e.button() == Qt.LeftButton:
+            self._press_pos = e.globalPosition().toPoint()
+            self._dragging = False
+        elif e.button() == Qt.RightButton:
+            self.clicked.emit(self.player, +1)
+        e.accept()
+
+    def mouseMoveEvent(self, e: QMouseEvent) -> None:
+        if self._press_pos is not None and (e.buttons() & Qt.LeftButton):
+            gpos = e.globalPosition().toPoint()
+            if not self._dragging and (gpos - self._press_pos).manhattanLength() >= 6:
+                self._dragging = True
+                self.window()._begin_drag(self._press_pos)
+            if self._dragging:
+                self.window()._move_drag(gpos)
+        e.accept()
+
+    def mouseReleaseEvent(self, e: QMouseEvent) -> None:
+        if e.button() == Qt.LeftButton:
+            was_drag = self._dragging
+            self._press_pos = None
+            self._dragging = False
+            if was_drag:
+                self.window()._end_drag()
+            else:
+                self.clicked.emit(self.player, -1)
+        e.accept()
+
+
 class Overlay(QWidget):
     def __init__(self) -> None:
         super().__init__()
@@ -194,6 +290,16 @@ class Overlay(QWidget):
         self.collapsed = False
         self.hotkeys_enabled = True
         self.snip_rect: QRect | None = None
+        self.play_rects: dict[str, QRect] = {}
+        self.auto_on = False
+        self._play_scale: float | None = None
+        self._auto_warn = ""
+        self._snip_queue: list[str] = []
+        from vision.play_tracker import RegionTracker
+        self.trackers = {p: RegionTracker() for p in PLAYERS}
+        self.auto_timer = QTimer(self)
+        self.auto_timer.setInterval(AUTO_INTERVAL_MS)
+        self.auto_timer.timeout.connect(self._auto_tick)
         self.settings = QSettings("GuandanCounter", "GuandanCounter")
         self._drag_offset: QPoint | None = None
         from ui.hotkeys import GlobalHotkeys
@@ -217,6 +323,7 @@ class Overlay(QWidget):
         self.btn_scan = self._button("识别", "识别手牌（首次框选，之后直接按上次区域；Shift+F2 重框）")
         self.btn_undo = self._button("撤销", "撤销上一步 (Ctrl+Z)")
         self.btn_reset = self._button("重开", "重新开局，保留级牌 (F5)")
+        self.btn_auto = self._button("自动", "自动识别三家出牌并扣除 (F3 或 Alt+W)", checkable=True)
         self.btn_collapse = self._button("收起", "收起/展开牌面 (F4 或 Alt+C)")
         self.btn_help = self._button("?", "操作说明")
         self.btn_close = self._button("×", "退出")
@@ -227,13 +334,14 @@ class Overlay(QWidget):
         self.btn_scan.clicked.connect(self._recognize)
         self.btn_undo.clicked.connect(self._undo)
         self.btn_reset.clicked.connect(self._reset)
+        self.btn_auto.clicked.connect(lambda: self._toggle_auto())
         self.btn_collapse.clicked.connect(self._toggle_collapse)
         self.btn_help.clicked.connect(self._show_help)
         self.btn_close.clicked.connect(self.close)
 
         bar = QHBoxLayout()
         bar.setSpacing(4)
-        for b in (self.btn_level, self.btn_hand, self.btn_scan, self.btn_undo, self.btn_reset):
+        for b in (self.btn_level, self.btn_hand, self.btn_scan, self.btn_auto, self.btn_undo, self.btn_reset):
             bar.addWidget(b)
         bar.addStretch(1)
         bar.addWidget(self.btn_collapse)
@@ -252,6 +360,18 @@ class Overlay(QWidget):
             grid.addWidget(cell, 0, i)
             self.cells[rank] = cell
 
+        # 三家剩余手牌 & 最近一手
+        self.player_box = QWidget()
+        prow = QHBoxLayout(self.player_box)
+        prow.setContentsMargins(0, 0, 0, 0)
+        prow.setSpacing(4)
+        self.players: dict[str, PlayerBox] = {}
+        for p in PLAYERS:
+            box = PlayerBox(p)
+            box.clicked.connect(self._on_player)
+            prow.addWidget(box, 1)
+            self.players[p] = box
+
         self.status = QLabel()
         self.status.setObjectName("status")
 
@@ -260,6 +380,7 @@ class Overlay(QWidget):
         lay.setSpacing(5)
         lay.addLayout(bar)
         lay.addWidget(self.grid_box)
+        lay.addWidget(self.player_box)
         lay.addWidget(self.status)
 
         self._restore_settings()
@@ -283,6 +404,9 @@ class Overlay(QWidget):
         c = self.counter
         for rank, cell in self.cells.items():
             cell.update_view(c.remaining(rank), rank == c.level, self.picking_level)
+        for p, box in self.players.items():
+            box.update_view(c.player_left[p], c.last_play[p])
+        self.btn_auto.setChecked(self.auto_on)
         self.btn_level.setChecked(self.picking_level)
         self.btn_level.setText(f"级牌:{c.level}" if c.level else "级牌")
         self.btn_undo.setEnabled(c.can_undo())
@@ -299,7 +423,114 @@ class Overlay(QWidget):
                 msg += f"（已扣手牌 {c.hand_count} 张）"
             if not c.level:
                 msg += "  · 还没标级牌"
+            if self.auto_on:
+                msg += "  · 自动记牌中"
+            if self._auto_warn:
+                msg += f"  · {self._auto_warn}"
         self.status.setText(msg)
+
+    # ---------- 三家 ----------
+    def _on_player(self, player: str, delta: int) -> None:
+        self.counter.adjust_player(player, delta)
+        self.refresh()
+
+    # ---------- 自动记牌 ----------
+    def _toggle_auto(self, on: bool | None = None) -> None:
+        on = (not self.auto_on) if on is None else on
+        if not on:
+            self.auto_on = False
+            self.auto_timer.stop()
+            self.refresh()
+            return
+        missing = [p for p in PLAYERS if p not in self.play_rects]
+        if missing:
+            self.auto_on = False
+            self.refresh()
+            self._start_play_snips(missing, then_start=True)
+            return
+        for t in self.trackers.values():
+            t.reset()
+        self._auto_warn = ""
+        self.auto_on = True
+        self.auto_timer.start()
+        self.refresh()
+
+    def _start_play_snips(self, players: list[str], then_start: bool = False) -> None:
+        """依次框选几家的出牌区。"""
+        if getattr(self, "_snip", None) is not None:
+            return
+        self._snip_queue = list(players)
+        self._snip_then_start = then_start
+        self._saved_opacity = self.windowOpacity()
+        self.setWindowOpacity(0.0)
+        QTimer.singleShot(200, self._next_play_snip)
+
+    def _next_play_snip(self) -> None:
+        from ui.snip import SnipOverlay
+        if not self._snip_queue:
+            self._snip = None
+            self.setWindowOpacity(self._saved_opacity)
+            self._play_scale = None
+            if self._snip_then_start:
+                self._toggle_auto(True)
+            return
+        p = self._snip_queue[0]
+        self._snip = SnipOverlay(hint=f"框选【{p}】出牌后牌会出现的区域（别框进头像和数字）；Esc / 右键取消")
+        self._snip.selected.connect(self._on_play_snipped)
+        self._snip.cancelled.connect(self._on_play_snip_cancel)
+        self._snip.start()
+
+    def _on_play_snipped(self, _img, rect) -> None:
+        p = self._snip_queue.pop(0)
+        if isinstance(rect, QRect):
+            self.play_rects[p] = rect
+            self.settings.setValue(f"play_rect_{PLAYERS.index(p)}", rect)
+        self._snip = None
+        QTimer.singleShot(150, self._next_play_snip)
+
+    def _on_play_snip_cancel(self) -> None:
+        self._snip_queue = []
+        self._snip = None
+        self.setWindowOpacity(self._saved_opacity)
+        self.refresh()
+
+    def _auto_tick(self) -> None:
+        from ui.snip import grab_regions
+        if getattr(self, "_snip", None) is not None:
+            return
+        if getattr(self, "_detector", None) is None:
+            from vision.detector import TemplateDetector
+            self._detector = TemplateDetector()
+        imgs = grab_regions([self.play_rects.get(p) for p in PLAYERS])
+        changed = False
+        for p, img in zip(PLAYERS, imgs):
+            if img is None:
+                continue
+            counts = self._detect_play(img)
+            delta = self.trackers[p].feed(counts)
+            if not delta:
+                continue
+            applied, dropped = self.counter.apply_play(p, delta)
+            if applied:
+                self.players[p].flash()
+                changed = True
+            self._auto_warn = (f"{p}的 " + " ".join(f"{k}×{v}" for k, v in dropped.items())
+                               + " 超过剩余，没扣（可能认错）") if dropped else ""
+            changed = changed or bool(dropped)
+        if changed:
+            self.refresh()
+
+    def _detect_play(self, img) -> dict[str, int]:
+        """识别一家出牌区的牌。第一次认出牌时确定缩放比例，之后一直用这个比例（快）。"""
+        det = self._detector
+        if self._play_scale is None:
+            s, cards = det.best_scale(img)
+            if s is None:
+                return {}
+            self._play_scale = s
+        else:
+            cards = det.detect_at(img, self._play_scale)
+        return det.tally(cards, self.counter.level)
 
     # ---------- 操作 ----------
     def _on_cell(self, rank: str, delta: int) -> None:
@@ -328,6 +559,9 @@ class Overlay(QWidget):
         box.exec()
         if box.clickedButton() is yes:
             self.counter.reset(keep_level=True)
+            for t in self.trackers.values():
+                t.reset()
+            self._auto_warn = ""
             self.picking_level = False
             self.btn_hand.setChecked(False)
             self.refresh()
@@ -407,6 +641,9 @@ class Overlay(QWidget):
         if key == Qt.Key_F4:
             self._toggle_collapse()
             return
+        if key == Qt.Key_F3:
+            self._toggle_auto()
+            return
         if key == Qt.Key_F2:
             self._recognize(force_snip=bool(mods & Qt.ShiftModifier))
             return
@@ -475,6 +712,7 @@ class Overlay(QWidget):
         menu.addAction(hk)
         menu.addAction("收起 / 展开", self._toggle_collapse)
         menu.addAction("重新框选识别区", lambda: self._recognize(force_snip=True))
+        menu.addAction("重新框选三家出牌区", lambda: self._start_play_snips(list(PLAYERS), then_start=self.auto_on))
         menu.addSeparator()
         menu.addAction("操作说明", self._show_help)
         menu.addAction("退出", self.close)
@@ -493,6 +731,7 @@ class Overlay(QWidget):
     def _toggle_collapse(self) -> None:
         self.collapsed = not self.collapsed
         self.grid_box.setVisible(not self.collapsed)
+        self.player_box.setVisible(not self.collapsed)
         self.status.setVisible(not self.collapsed)
         self.btn_collapse.setText("展开" if self.collapsed else "收起")
         self.adjustSize()
@@ -509,6 +748,7 @@ class Overlay(QWidget):
         self._hotkeys.register(MOD_ALT, ord("Z"), self._undo)
         self._hotkeys.register(MOD_ALT, ord("C"), self._toggle_collapse)
         self._hotkeys.register(MOD_ALT, ord("R"), self._recognize)
+        self._hotkeys.register(MOD_ALT, ord("W"), self._toggle_auto)
 
     # ---------- 设置保存 ----------
     def _restore_settings(self) -> None:
@@ -530,8 +770,22 @@ class Overlay(QWidget):
         rect = self.settings.value("snip_rect")
         if isinstance(rect, QRect) and rect.width() >= 20 and rect.height() >= 20:
             self.snip_rect = rect
+        for i, p in enumerate(PLAYERS):
+            r = self.settings.value(f"play_rect_{i}")
+            if isinstance(r, QRect) and r.width() >= 10 and r.height() >= 10:
+                self.play_rects[p] = r
+
+    def showEvent(self, e) -> None:
+        super().showEvent(e)
+        # 让自己不出现在截图里（Win10 2004+），这样叠在游戏上也不会挡住识别
+        try:
+            import ctypes
+            ctypes.windll.user32.SetWindowDisplayAffinity(int(self.winId()), 0x11)
+        except Exception:
+            pass
 
     def closeEvent(self, e) -> None:
+        self.auto_timer.stop()
         self._hotkeys.clear()
         self.settings.setValue("pos", self.pos())
         self.settings.setValue("opacity", self.windowOpacity())

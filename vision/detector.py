@@ -83,6 +83,30 @@ class TemplateDetector:
                 break
         return best
 
+    # ---------- 出牌区：牌可能比手牌小，需要换比例 ----------
+    SCALES = (1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.8, 2.0, 0.9, 0.8, 0.7)
+
+    def detect_at(self, img_bgr: np.ndarray, scale: float) -> list[Card]:
+        """把图缩放 scale 倍后识别（scale>1 表示牌比模板小，要放大），坐标换回原图。"""
+        if abs(scale - 1.0) < 1e-3:
+            return self._detect_once(img_bgr)
+        im = cv2.resize(img_bgr, None, fx=scale, fy=scale,
+                        interpolation=cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC)
+        cards = self._detect_once(im)
+        for c in cards:
+            c.x, c.y, c.w, c.h = int(c.x / scale), int(c.y / scale), int(c.w / scale), int(c.h / scale)
+        return cards
+
+    def best_scale(self, img_bgr: np.ndarray) -> tuple[float | None, list[Card]]:
+        """试一遍常见比例，取识别分数总和最高的。一张都没认出来返回 (None, [])。"""
+        best_s, best_cards, best_score = None, [], 0.0
+        for s in self.SCALES:
+            cards = self.detect_at(img_bgr, s)
+            score = sum(c.score for c in cards)
+            if score > best_score + 0.05:
+                best_s, best_cards, best_score = s, cards, score
+        return best_s, best_cards
+
     def _detect_once(self, img_bgr: np.ndarray) -> list[Card]:
         g = ink(img_bgr)
         cands: list[tuple[float, int, int, int, int, str]] = []

@@ -22,8 +22,9 @@ class SnipOverlay(QWidget):
     selected = Signal(object, object)   # (img_bgr, global_rect)
     cancelled = Signal()
 
-    def __init__(self) -> None:
+    def __init__(self, hint: str = "拖动鼠标框选自己的手牌区域（框大一点没关系），松开即识别；Esc / 右键取消") -> None:
         super().__init__(None)
+        self.hint = hint
         screen = QGuiApplication.screenAt(QCursor.pos()) or QGuiApplication.primaryScreen()
         self.shot: QPixmap = screen.grabWindow(0)          # 物理像素，带 devicePixelRatio
         self.dpr = self.shot.devicePixelRatio() or 1.0
@@ -54,7 +55,11 @@ class SnipOverlay(QWidget):
             p.setPen(Qt.white)
             p.drawText(r.x() + 4, max(r.y() - 6, 14), f"{src.width()} × {src.height()}")
         p.setPen(Qt.white)
-        p.drawText(20, 30, "拖动鼠标框选自己的手牌区域（框大一点没关系），松开即识别；Esc / 右键取消")
+        f = p.font()
+        f.setPointSize(13)
+        f.setBold(True)
+        p.setFont(f)
+        p.drawText(20, 34, self.hint)
 
     # ---------- 鼠标 ----------
     def mousePressEvent(self, e) -> None:
@@ -95,6 +100,33 @@ class SnipOverlay(QWidget):
     def _cancel(self) -> None:
         self.close()
         self.cancelled.emit()
+
+
+def grab_regions(rects: list[QRect]) -> list[np.ndarray | None]:
+    """一次截多个区域：同一块屏幕只截一次整屏，再分别裁剪。"""
+    shots: dict[int, tuple] = {}
+    out: list[np.ndarray | None] = []
+    for rect in rects:
+        if not isinstance(rect, QRect) or rect.width() < 10 or rect.height() < 10:
+            out.append(None)
+            continue
+        screen = QGuiApplication.screenAt(rect.center())
+        if screen is None:
+            out.append(None)
+            continue
+        key = id(screen)
+        if key not in shots:
+            shot = screen.grabWindow(0)
+            shots[key] = (shot, shot.devicePixelRatio() or 1.0, screen.geometry())
+        shot, dpr, sg = shots[key]
+        local = rect.translated(-sg.x(), -sg.y()).intersected(QRect(0, 0, sg.width(), sg.height()))
+        if local.width() < 10 or local.height() < 10:
+            out.append(None)
+            continue
+        src = QRect(int(local.x() * dpr), int(local.y() * dpr),
+                    int(local.width() * dpr), int(local.height() * dpr))
+        out.append(qimage_to_bgr(shot.copy(src).toImage()))
+    return out
 
 
 def grab_region(global_rect: QRect) -> np.ndarray | None:

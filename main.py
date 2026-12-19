@@ -12,6 +12,7 @@ def selftest() -> int:
         import cv2
         from PySide6.QtWidgets import QApplication
         from vision.detector import TemplateDetector, template_dir
+        from vision.play_tracker import RegionTracker  # noqa: F401
         from vision.imgio import imread  # noqa: F401
         from ui.snip import SnipOverlay  # noqa: F401
         from ui.recognize_dialog import RecognizeDialog  # noqa: F401
