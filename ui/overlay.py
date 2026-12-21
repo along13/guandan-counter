@@ -45,7 +45,7 @@ HELP_TEXT = """操作方法
   Alt + 点数键：对应点数减 1（如 Alt+A、Alt+K、Alt+2）
   Alt + Shift + 点数键：加 1
   Alt + Z：撤销      Alt + C：收起/展开      Alt + R：识别手牌
-  Alt + W：开/关自动记牌
+  Alt + W：开/关自动记牌      Alt + G：开/关牌力分析
 
 自动记牌（F3 或「自动」按钮）：
        第一次打开时依次框选「上家 / 对家 / 下家」的出牌区域（框住牌出现的地方，
@@ -60,6 +60,9 @@ HELP_TEXT = """操作方法
        想换区域时按 Shift+F2 或在核对框点「重新截图」。
 扣手牌（手动）：打开「扣手牌」，把自己的 27 张牌点一遍，
        点完再关掉，然后记别人出的牌。
+牌力分析（F6 或「分析」按钮）：
+       实时提示外面还有哪些炸弹/同花顺、自己哪些单/对/三已经全大、以及 ★ 的最优用法。
+       打牌中按住 Alt 再左键点牌格，可以从自己的分析手牌里去掉一张已出的牌。
 """
 
 STYLE = """
@@ -100,6 +103,10 @@ QFrame#player[low="true"] QLabel#pcount { color: #ff7070; }
 QLabel#pname { font-size: 12px; color: #c0c8d8; font-weight: bold; }
 QLabel#pcount { font-size: 16px; font-weight: bold; color: #ffffff; }
 QLabel#plast { font-size: 12px; color: #b8c0d0; }
+QLabel#analysis {
+    background: #252a36; border: 1px solid #3a4152; border-radius: 4px;
+    padding: 5px 8px; font-size: 12px; color: #d8dee9;
+}
 """
 
 
@@ -178,6 +185,8 @@ class CardCell(QFrame):
             self._dragging = False
             if was_drag:
                 self.window()._end_drag()
+            elif e.modifiers() & Qt.AltModifier:
+                self.window()._play_mine(self.rank)
             else:
                 self.clicked.emit(self.rank, +1)
         e.accept()
@@ -292,7 +301,9 @@ class Overlay(QWidget):
         self.snip_rect: QRect | None = None
         self.play_rects: dict[str, QRect] = {}
         self.auto_on = False
+        self.analysis_on = True
         self._play_scale: float | None = None
+        self._last_suits: dict[str, list[tuple[str, str]]] = {}
         self._auto_warn = ""
         self._snip_queue: list[str] = []
         from vision.play_tracker import RegionTracker
@@ -324,6 +335,7 @@ class Overlay(QWidget):
         self.btn_undo = self._button("撤销", "撤销上一步 (Ctrl+Z)")
         self.btn_reset = self._button("重开", "重新开局，保留级牌 (F5)")
         self.btn_auto = self._button("自动", "自动识别三家出牌并扣除 (F3 或 Alt+W)", checkable=True)
+        self.btn_analysis = self._button("分析", "牌型分析与出牌提示 (F6 或 Alt+G)", checkable=True)
         self.btn_collapse = self._button("收起", "收起/展开牌面 (F4 或 Alt+C)")
         self.btn_help = self._button("?", "操作说明")
         self.btn_close = self._button("×", "退出")
@@ -335,13 +347,14 @@ class Overlay(QWidget):
         self.btn_undo.clicked.connect(self._undo)
         self.btn_reset.clicked.connect(self._reset)
         self.btn_auto.clicked.connect(lambda: self._toggle_auto())
+        self.btn_analysis.clicked.connect(lambda: self._toggle_analysis())
         self.btn_collapse.clicked.connect(self._toggle_collapse)
         self.btn_help.clicked.connect(self._show_help)
         self.btn_close.clicked.connect(self.close)
 
         bar = QHBoxLayout()
         bar.setSpacing(4)
-        for b in (self.btn_level, self.btn_hand, self.btn_scan, self.btn_auto, self.btn_undo, self.btn_reset):
+        for b in (self.btn_level, self.btn_hand, self.btn_scan, self.btn_auto, self.btn_analysis, self.btn_undo, self.btn_reset):
             bar.addWidget(b)
         bar.addStretch(1)
         bar.addWidget(self.btn_collapse)
@@ -372,6 +385,11 @@ class Overlay(QWidget):
             prow.addWidget(box, 1)
             self.players[p] = box
 
+        self.analysis_label = QLabel()
+        self.analysis_label.setObjectName("analysis")
+        self.analysis_label.setTextFormat(Qt.RichText)
+        self.analysis_label.setWordWrap(True)
+
         self.status = QLabel()
         self.status.setObjectName("status")
 
@@ -381,6 +399,7 @@ class Overlay(QWidget):
         lay.addLayout(bar)
         lay.addWidget(self.grid_box)
         lay.addWidget(self.player_box)
+        lay.addWidget(self.analysis_label)
         lay.addWidget(self.status)
 
         self._restore_settings()
@@ -407,6 +426,7 @@ class Overlay(QWidget):
         for p, box in self.players.items():
             box.update_view(c.player_left[p], c.last_play[p])
         self.btn_auto.setChecked(self.auto_on)
+        self.btn_analysis.setChecked(self.analysis_on)
         self.btn_level.setChecked(self.picking_level)
         self.btn_level.setText(f"级牌:{c.level}" if c.level else "级牌")
         self.btn_undo.setEnabled(c.can_undo())
@@ -428,6 +448,28 @@ class Overlay(QWidget):
             if self._auto_warn:
                 msg += f"  · {self._auto_warn}"
         self.status.setText(msg)
+        self._update_analysis()
+
+    def _update_analysis(self) -> None:
+        show = self.analysis_on and not self.collapsed
+        self.analysis_label.setVisible(show)
+        if not show:
+            return
+        from core.analysis import analyze, to_html
+        c = self.counter
+        rem = {r: c.remaining(r) for r in RANKS}
+        res = analyze(rem, c.level, c.my_cards, c.suit_seen)
+        self.analysis_label.setText(to_html(res, bool(c.my_cards)))
+        self.adjustSize()
+
+    def _toggle_analysis(self, on: bool | None = None) -> None:
+        self.analysis_on = (not self.analysis_on) if on is None else on
+        self.refresh()
+        self.adjustSize()
+
+    def _play_mine(self, rank: str) -> None:
+        if self.counter.play_my_card(rank):
+            self.refresh()
 
     # ---------- 三家 ----------
     def _on_player(self, player: str, delta: int) -> None:
@@ -506,11 +548,13 @@ class Overlay(QWidget):
         for p, img in zip(PLAYERS, imgs):
             if img is None:
                 continue
-            counts = self._detect_play(img)
+            counts, suits = self._detect_play(img)
+            if counts:
+                self._last_suits[p] = suits
             delta = self.trackers[p].feed(counts)
             if not delta:
                 continue
-            applied, dropped = self.counter.apply_play(p, delta)
+            applied, dropped = self.counter.apply_play(p, delta, suits=self._last_suits.get(p))
             if applied:
                 self.players[p].flash()
                 changed = True
@@ -520,17 +564,18 @@ class Overlay(QWidget):
         if changed:
             self.refresh()
 
-    def _detect_play(self, img) -> dict[str, int]:
+    def _detect_play(self, img) -> tuple[dict[str, int], list[tuple[str, str]]]:
         """识别一家出牌区的牌。第一次认出牌时确定缩放比例，之后一直用这个比例（快）。"""
         det = self._detector
         if self._play_scale is None:
             s, cards = det.best_scale(img)
             if s is None:
-                return {}
+                return {}, []
             self._play_scale = s
         else:
             cards = det.detect_at(img, self._play_scale)
-        return det.tally(cards, self.counter.level)
+        lvl = self.counter.level
+        return det.tally(cards, lvl), [(c.key(lvl), c.suit) for c in cards]
 
     # ---------- 操作 ----------
     def _on_cell(self, rank: str, delta: int) -> None:
@@ -622,7 +667,8 @@ class Overlay(QWidget):
             return
         if result == RecognizeDialog.Accepted:
             try:
-                self.counter.apply_batch(dlg.counts(), from_hand=True, level=dlg.level())
+                self.counter.apply_batch(dlg.counts(), from_hand=True, level=dlg.level(),
+                                         cards=dlg.card_list())
             except ValueError as e:
                 self._info("扣除失败", str(e))
             self.picking_level = False
@@ -634,6 +680,9 @@ class Overlay(QWidget):
         key, mods = e.key(), e.modifiers()
         if mods & Qt.ControlModifier and key == Qt.Key_Z:
             self._undo()
+            return
+        if key == Qt.Key_F6:
+            self._toggle_analysis()
             return
         if key == Qt.Key_F5:
             self._reset()
@@ -732,6 +781,7 @@ class Overlay(QWidget):
         self.collapsed = not self.collapsed
         self.grid_box.setVisible(not self.collapsed)
         self.player_box.setVisible(not self.collapsed)
+        self.analysis_label.setVisible(not self.collapsed and self.analysis_on)
         self.status.setVisible(not self.collapsed)
         self.btn_collapse.setText("展开" if self.collapsed else "收起")
         self.adjustSize()
@@ -749,6 +799,7 @@ class Overlay(QWidget):
         self._hotkeys.register(MOD_ALT, ord("C"), self._toggle_collapse)
         self._hotkeys.register(MOD_ALT, ord("R"), self._recognize)
         self._hotkeys.register(MOD_ALT, ord("W"), self._toggle_auto)
+        self._hotkeys.register(MOD_ALT, ord("G"), self._toggle_analysis)
 
     # ---------- 设置保存 ----------
     def _restore_settings(self) -> None:
@@ -767,6 +818,7 @@ class Overlay(QWidget):
             self.counter.level = level
         self._toggle_wheel(_bool("wheel_enabled", True))
         self._toggle_hotkeys(_bool("hotkeys_enabled", True))
+        self.analysis_on = _bool("analysis_on", True)
         rect = self.settings.value("snip_rect")
         if isinstance(rect, QRect) and rect.width() >= 20 and rect.height() >= 20:
             self.snip_rect = rect
@@ -792,6 +844,7 @@ class Overlay(QWidget):
         self.settings.setValue("level", self.counter.level or "")
         self.settings.setValue("wheel_enabled", self.wheel_enabled)
         self.settings.setValue("hotkeys_enabled", self.hotkeys_enabled)
+        self.settings.setValue("analysis_on", self.analysis_on)
         if self.snip_rect is not None:
             self.settings.setValue("snip_rect", self.snip_rect)
         super().closeEvent(e)

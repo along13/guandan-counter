@@ -11,6 +11,7 @@ def selftest() -> int:
         import numpy  # noqa: F401
         import cv2
         from PySide6.QtWidgets import QApplication
+        from core.analysis import analyze, to_html  # noqa: F401
         from vision.detector import TemplateDetector, template_dir
         from vision.play_tracker import RegionTracker  # noqa: F401
         from vision.imgio import imread  # noqa: F401

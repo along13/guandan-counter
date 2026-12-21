@@ -154,6 +154,19 @@ class RecognizeDialog(QDialog):
     def counts(self) -> dict[str, int]:
         return {r: sp.value() for r, sp in self.spins.items() if sp.value() > 0}
 
+    def card_list(self) -> list[tuple[str, str]]:
+        """返回核对后的 [(列名, 花色)]，保留识别出的花色，手动补增的填 '?'。"""
+        lvl = self.level()
+        by_key: dict[str, list[str]] = {}
+        for c in self.cards:
+            by_key.setdefault(c.key(lvl), []).append(c.suit)
+        out: list[tuple[str, str]] = []
+        for r, n in self.counts().items():
+            suits = by_key.get(r, [])
+            for i in range(n):
+                out.append((r, suits[i] if i < len(suits) else "?"))
+        return out
+
     def _retally(self) -> None:
         """级牌变了，红桃级牌要算到 ★ 里，所以重新统计。"""
         self.detected = TemplateDetector.tally(self.cards, self.level())

@@ -49,6 +49,8 @@ class _Snapshot:
     hand_count: int
     player_left: dict[str, int]
     last_play: dict[str, dict[str, int]]
+    my_cards: list[tuple[str, str]]
+    suit_seen: dict[str, int]
 
 
 _UNSET = object()
@@ -61,11 +63,16 @@ class Counter:
         self.hand_count = 0
         self.player_left: dict[str, int] = {p: HAND_SIZE for p in PLAYERS}
         self.last_play: dict[str, dict[str, int]] = {p: {} for p in PLAYERS}
+        self.my_cards: list[tuple[str, str]] = []
+        self.suit_seen: dict[str, int] = {}
         self._history: list[_Change | _LevelChange | _Snapshot] = []
 
     def _snapshot(self) -> _Snapshot:
-        return _Snapshot(self.level, dict(self.played), self.hand_count,
-                         dict(self.player_left), {p: dict(v) for p, v in self.last_play.items()})
+        return _Snapshot(
+            self.level, dict(self.played), self.hand_count,
+            dict(self.player_left), {p: dict(v) for p, v in self.last_play.items()},
+            list(self.my_cards), dict(self.suit_seen),
+        )
 
     # ---------- 查询 ----------
     def base(self, rank: str) -> int:
@@ -97,6 +104,13 @@ class Counter:
         self.played[rank] = new
         if from_hand:
             self.hand_count += delta
+            if delta > 0:
+                self.my_cards.append((rank, "?"))
+            else:
+                for i in range(len(self.my_cards) - 1, -1, -1):
+                    if self.my_cards[i][0] == rank:
+                        self.my_cards.pop(i)
+                        break
         self._history.append(_Change(rank, delta, from_hand))
         return True
 
@@ -118,7 +132,7 @@ class Counter:
             self.played[rank] = 6
 
     def apply_batch(self, counts: dict[str, int], from_hand: bool = True,
-                    level=_UNSET) -> None:
+                    level=_UNSET, cards: list[tuple[str, str]] | None = None) -> None:
         """一次扣掉多张牌（比如识别出的手牌），可以顺便设级牌。撤销时算一步。
         有任何一列不够扣，就报 ValueError，状态不变。"""
         new_level = self.level if level is _UNSET else level
@@ -143,6 +157,14 @@ class Counter:
         self.played = played
         if from_hand:
             self.hand_count += sum(counts.values())
+            if cards is not None:
+                self.my_cards.extend(cards)
+                for k, s in cards:
+                    if s in ("s", "h", "c", "d"):
+                        self.suit_seen[k + s] = self.suit_seen.get(k + s, 0) + 1
+            else:
+                for rank, n in counts.items():
+                    self.my_cards.extend([(rank, "?")] * n)
         self._history.append(snap)
 
     def undo(self) -> bool:
@@ -152,16 +174,25 @@ class Counter:
         if isinstance(item, _Snapshot):
             self.level, self.played, self.hand_count = item.level, item.played, item.hand_count
             self.player_left, self.last_play = item.player_left, item.last_play
+            self.my_cards, self.suit_seen = item.my_cards, item.suit_seen
         elif isinstance(item, _Change):
             self.played[item.rank] -= item.delta
             if item.from_hand:
                 self.hand_count -= item.delta
+                if item.delta > 0:
+                    for i in range(len(self.my_cards) - 1, -1, -1):
+                        if self.my_cards[i][0] == item.rank:
+                            self.my_cards.pop(i)
+                            break
+                else:
+                    self.my_cards.append((item.rank, "?"))
         else:
             self.level = item.old_level
             self.played = item.old_played
         return True
 
-    def apply_play(self, player: str, counts: dict[str, int]) -> tuple[dict[str, int], dict[str, int]]:
+    def apply_play(self, player: str, counts: dict[str, int],
+                   suits: list[tuple[str, str]] | None = None) -> tuple[dict[str, int], dict[str, int]]:
         """记录某一家出了一手牌：扣剩余牌、扣这家的手牌数、记下最近一手。撤销时算一步。
         不够扣的部分（多半是识别错了）不扣，放在第二个返回值里。返回 (实际扣掉的, 没扣掉的)。"""
         if player not in self.player_left:
@@ -183,7 +214,20 @@ class Counter:
             self.played[rank] += n
         self.player_left[player] = max(0, self.player_left[player] - sum(applied.values()))
         self.last_play[player] = applied
+        if suits:
+            for k, s in suits:
+                if s in ("s", "h", "c", "d") and k in applied:
+                    self.suit_seen[k + s] = self.suit_seen.get(k + s, 0) + 1
         return applied, dropped
+
+    def play_my_card(self, rank: str) -> bool:
+        """打牌过程中，从自己当前分析用的手牌里去掉一张已打出的牌（不影响外面剩余数）。"""
+        for i in range(len(self.my_cards) - 1, -1, -1):
+            if self.my_cards[i][0] == rank:
+                self._history.append(self._snapshot())
+                self.my_cards.pop(i)
+                return True
+        return False
 
     def adjust_player(self, player: str, delta: int) -> bool:
         """手动修正某一家的剩余手牌数（delta=-1 少一张，+1 多一张）。"""
@@ -199,6 +243,8 @@ class Counter:
         self.hand_count = 0
         self.player_left = {p: HAND_SIZE for p in PLAYERS}
         self.last_play = {p: {} for p in PLAYERS}
+        self.my_cards = []
+        self.suit_seen = {}
         self._history.clear()
         if not keep_level:
             self.level = None
